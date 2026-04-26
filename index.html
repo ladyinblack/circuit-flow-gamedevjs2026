@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8" />
+	<title>Power Grid Puzzle</title>
+	<script src="src/phaser.js"></script>
+	<style>
+		body {
+			margin: 0;
+			background: #1A1A1A;
+			font-family: Arial, sans-serif;
+		}
+	</style>
+</head>
+<body>
+	<script>
+		/****************************************
+		 * LEVEL MANAGER 						*
+		 ****************************************
+		 */
+		const LevelManager = {
+			currentLevelIndex: 0,
+			
+			levels: [
+				'Level1',
+				'Level2',
+				'Level3',
+				'Level4',
+				'Level5',
+			],
+			
+			startGame(scene) {
+				this.currentLevelIndex = 0;
+				scene.scene.start(this.levels[this.currentLevelIndex]);
+			},
+			
+			nextLevel(scene) {
+				this.currentLevelIndex++;
+				
+				if (this.currentLevelIndex >= this.levels.length) {
+					scene.scene.start('Menu');		// or WinScreen later 
+				} else {
+					scene.scene.start(this.levels[this.currentLevelIndex]);
+				}
+			},
+			
+			restartLevel(scene) {
+				scene.scene.restart();
+			}
+		};
+		
+		/**************************************** 
+		 * BASE SCENE 							*
+		 ****************************************
+		 */
+		class BaseScene extends Phaser.Scene {
+			constructor(key) {
+				super(key);
+			}
+			
+			create() {
+				this.nodes = [];
+				this.lines = [];
+				this.energyParticles = [];
+				
+				this.startNode = null;
+				this.isDragging = false;
+				this.previewLine = null;
+				
+				this.levelComplete = false;
+				
+				this.score = 0;
+				this.chances = 3;		// similar to number of lives
+				this.timerEnabled = false;
+				this.timeLeft = 60;		// seconds 
+				
+				this.scoreText = this.add.text(10, 10, "💎 Efficiency Rating: 0", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				this.chancesText = this.add.text(10, 30, "💖 Chances: 3", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				/*
+				this.timerText = this.add.text(650, 10, "⏱️ Time: 60", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				*/
+				
+				if (this.timerEnabled) {
+					this.time.addEvent({
+						delay: 1000,
+						loop: true,
+						callback: () => {
+							this.timeLeft--;
+							this.timerText.setText(`⏱️ Time: ${this.timeLeft}`);
+							
+							if (this.timeLeft <= 0) {
+								this.gameOver();
+							}
+						}
+					});
+				}
+				
+				this.setupLevel();		// 👈🏽 child scene defines layout 
+				this.setupInput();		// 👈🏽 shared logic 
+			}
+			
+			// =================================== 
+			// 🎮 INPUT SYSTEM 
+			// =================================== 
+			setupInput() {
+				this.input.on('gameobjectdown', (pointer, gameObject) => {
+					if (this.levelComplete) return;
+					
+					// 🚫 Ignore non-node objects (buttons, text, etc.) 
+					if (!gameObject.type) return;
+					
+					if (gameObject.type === 'core') {
+						gameObject.setStrokeStyle(4, 0xFF0000);
+						
+						this.time.delayedCall(300, () => {
+							gameObject.setStrokeStyle(2, 0xFFFFFF);
+						});
+						
+						return;
+					}
+					
+					this.startNode = gameObject;
+					this.isDragging = true;
+					
+					// Create preview line 
+					this.previewLine = this.add.line(
+						0, 0,
+						gameObject.x, gameObject.y,
+						pointer.x, pointer.y,
+						0xFFFF00
+					).setOrigin(0, 0);
+					
+					gameObject.setStrokeStyle(4, 0xFFFF00);		// highlight
+				});
+				
+				this.input.on('pointermove', (pointer, currentlyOver) => {
+					if (!this.isDragging || !this.previewLine) return;
+					
+					this.previewLine.setTo(
+						this.startNode.x,
+						this.startNode.y,
+						pointer.x,
+						pointer.y
+					);
+					
+					// Highlight hovered node 
+					this.nodes.forEach(n => n.setStrokeStyle(2, 0xFFFFFF));
+					
+					if (currentlyOver.length > 0) {
+						currentlyOver[0].setStrokeStyle(4, 0x00FFFF);
+					}
+				});
+				
+				this.input.on('pointerup', (pointer, currentlyOver) => {
+					if (!this.isDragging) return;
+					
+					let endNode = null;
+					
+					if (currentlyOver.length > 0) {
+						endNode = currentlyOver[0];
+					}
+					
+					// Remove preview line 
+					if (this.previewLine) {
+						this.previewLine.destroy();
+						this.previewLine = null;
+					}
+					
+					// Reset highlight 
+					if (this.startNode) {
+						this.startNode.setStrokeStyle(2, 0xFFFFFF);
+					}
+					
+					if (this.startNode && endNode && this.startNode !== endNode) {
+						this.onConnectAttempt(this.startNode, endNode);
+					}
+					
+					this.startNode = null;
+					this.isDragging = false;
+				});
+			}
+			
+			// Hook for levels to override rules 
+			onConnectAttempt(nodeA, nodeB) {
+				const success = this.connectNodes(nodeA, nodeB);
+				if (!success) return;
+				
+				this.updatePower();
+				this.renderPower();
+				this.createEnergyFlow();
+				
+				if (!this.levelComplete && this.checkWin() && this.connectionsUsed < this.maxConnections) {
+					this.win();
+				}
+			}
+			
+			// ===================================== 
+			// 🔌 CORE MECHANICS 
+			// ===================================== 
+			createNode(x, y, type) {
+				let color = 0xAAAAAA;
+				if (type === 'power') color = 0x0000FF;
+				if (type === 'core') color = 0x00FF00;
+				if (type === 'dead' || type === 'trap') color = 0x555555;
+				
+				const node = this.add.circle(x, y, 20, color)
+					.setStrokeStyle(2, 0xFFFFFF)
+					.setInteractive();
+				
+				node.type = type;
+				node.outputs = [];
+				node.powered = false;
+				
+				this.nodes.push(node);
+				
+				return node;
+			}
+			
+			connectNodes(nodeA, nodeB) {
+				// Rules to prevent duplicate lines 
+				const exists = nodeA.outputs.some(c => c.to === nodeB);
+				if (exists) return false;
+				
+				if (nodeA.outputs.length >= 2) {
+					nodeA.setStrokeStyle(4, 0xFF0000);
+					
+					this.time.delayedCall(300, () => {
+						nodeA.setStrokeStyle(2, 0xFFFFFF);
+					});
+					
+					return false;
+				}
+				
+				if (this.connectionsUsed >= this.maxConnections) {
+					nodeA.setStrokeStyle(4, 0xFF0000);
+					
+					this.time.delayedCall(300, () => {
+						nodeA.setStrokeStyle(2, 0xFFFFFF);
+					});
+					this.gameOver();
+				}
+				
+				const line = this.add.line(
+					0, 0,
+					nodeA.x, nodeA.y,
+					nodeB.x, nodeB.y,
+					0xFFFFFF
+				).setOrigin(0, 0);
+				
+				const arrow = this.add.triangle(
+					(nodeA.x + nodeB.x) / 2,
+					(nodeA.y + nodeB.y) / 2,
+					0, 0, 10, 5, 0, 10, 
+					0xFFFF00
+				).setRotation(Phaser.Math.Angle.Between(
+					nodeA.x, nodeA.y,
+					nodeB.x, nodeB.y
+				));
+				
+				const connection = { from: nodeA, to: nodeB, line, arrow };
+				
+				nodeA.outputs.push(connection);
+				nodeB.outputs.push(connection);
+				
+				this.lines.push(connection);
+				
+				return true;
+			}
+			
+			checkWin() {
+				const power = this.nodes.find(n => n.type === 'power');
+				const visited = new Set();
+				
+				const dfs = (node) => {
+					if (!node || visited.has(node)) return false;
+					
+					if (node.type === 'dead' || node.type === 'trap') return false;
+					
+					if (node.type === 'core') return true;
+					
+					visited.add(node);
+					
+					return node.outputs.some(conn => dfs(conn.to));
+				};
+				
+				return dfs(power);
+			}
+			
+			updatePower() {
+				this.nodes.forEach(n => n.powered = false);
+				
+				const power = this.nodes.find(n => n.type === 'power');
+				// Defensive Improvement 
+				if (!power) return;			// To prevent crashes if something goes wrong later 
+				
+				const dfs = (node) => {
+					if (!node || node.powered) return;
+					
+					// 👇🏽 block dead nodes globally 
+					if (node.type === 'dead') return;
+					
+					node.powered = true;
+					
+					node.outputs.forEach(conn => dfs(conn.to));
+				};
+				
+				dfs(power);
+			}
+			
+			renderPower() {
+				this.nodes.forEach(node => {
+					if (node.powered) node.setFillStyle(0xFFFF00);		// glowing yellow 
+					else if (node.type === 'power') node.setFillStyle(0x0000FF);
+					else if (node.type === 'core') node.setFillStyle(0x00FF00);
+					else if (node.type === 'dead' || node.type === 'trap') node.setFillStyle(0x555555);
+					else node.setFillStyle(0xAAAAAA);
+				});
+				
+				this.lines.forEach(conn => {
+					if (conn.from.powered && conn.to.powered) {
+						conn.line.setStrokeStyle(4, 0xFFFF00);
+						conn.arrow.setFillStyle(0xFFFF00);
+					}
+					else
+						conn.line.setStrokeStyle(2, 0xFFFFFF);
+				});
+			}
+			
+			createEnergyFlow() {
+				this.tweens.killAll();		// clear old tweens 
+				
+				// Clear old particles 
+				this.energyParticles.forEach(p => p.destroy());
+				this.energyParticles = [];
+				
+				this.lines.forEach(conn => {
+					// Only animate powered connections (outputs)
+					if (!(conn.from.powered && conn.to.powered)) return;
+					
+					for (let i = 0; i < 3; i++) {
+						const dot = this.add.circle(conn.from.x, conn.from.y, 4, 0xFFFF00);
+						
+						this.energyParticles.push(dot);
+						
+						this.tweens.add({
+							targets: dot,
+							x: conn.to.x,
+							y: conn.to.y,
+							duration: 800,
+							delay: i * 200,
+							repeat: -1,
+							yoyo: false,
+							ease: 'Linear'
+						});
+					}
+				});
+			}
+			
+			showWarning(message) {
+				// Flash screen 
+				this.cameras.main.flash(200, 255, 0, 0);
+				
+				// Shake screen 
+				this.cameras.main.shake(200, 0.01);
+				
+				this.lines.forEach(conn => {
+					conn.line.setStrokeStyle(4, 0xff0000);
+				});
+				
+				// Flicker nodes 
+				this.nodes.forEach(node => {
+					this.tweens.add({
+						targets: node,
+						alpha: 0.3,
+						yoyo: true,
+						duration: 100,
+						repeat: 2
+					});
+				});
+				
+				const text = this.add.text(300, 100, message, {
+					fontSize: "24px",
+					color: "#FF0000"
+				});
+				
+				this.tweens.add({
+					targets: text,
+					alpha: 0,
+					duration: 800,
+					onComplete: () => text.destroy()
+				});
+			};
+			// ================================ 
+			// 🏁 GAME STATES 
+			// ================================ 
+			win() {
+				this.levelComplete = true;
+				
+				this.score = (this.maxConnections - this.connectionsUsed) * 100;
+				this.scoreText.setText(`💎 Score: ${this.score}`);
+				
+				console.log("LEVEL COMPLETE");
+				
+				this.add.text(300, 50, "LEVEL COMPLETE!", {
+					fontSize: "32px",
+					color: "#00FF00",
+					backgroundColor: "#990099"
+				});
+				
+				this.isDragging = false;
+				this.startNode = null;
+				
+				// Prevent further game interactions 
+				this.input.removeAllListeners();
+				/*
+				this.time.delayedCall(1200, () => {
+					LevelManager.nextLevel(this);
+				});
+				*/
+				
+				/** PLAY NEXT LEVEL */
+				this.initializeModule();
+				
+				/** BACK TO MAIN MENU SCREEN */
+				this.backToMain();
+				
+			}
+			
+			gameOver() {
+				this.add.text(300, 250, "SYSTEM FAILURE", {
+					fontSize: "40px",
+					color: "#FF0000"
+				});
+				
+				this.input.removeAllListeners();
+				
+				this.retryModule();
+				
+				this.backToMain();
+			};
+			
+			nextLevel() {
+				// overridden per level or handled globally 
+			};
+			
+			restartLevel() {
+				// overridden per level or handled globally 
+			};
+			
+			initializeModule() {
+				const nextBtn = this.add.text(550, 500, "INITIALIZE NEXT \nMODULE ⏭️", {
+					fontSize: "24px",
+					color: "#170C79",
+					backgroundColor: "#8ACBD0"
+				}).setInteractive();
+				
+				nextBtn.on('pointerdown', () => {
+					LevelManager.nextLevel(this);
+				});
+				
+				nextBtn.on('pointerover', () => {
+					nextBtn.setStyle({ 
+						color: "#56B6C6",
+						backgroundColor: "#EFE3CA"
+					});
+				});
+				
+				nextBtn.on('pointerout', () => {
+					nextBtn.setStyle({ 
+						color: "#170C79",
+						backgroundColor: "#8ACBD0"
+					});
+				});
+			};
+			
+			retryModule() {
+				const redoBtn = this.add.text(550, 500, "TRY AGAIN 🔄️", {
+					fontSize: "24px",
+					color: "#170C79",
+					backgroundColor: "#8ACBD0"
+				}).setInteractive();
+				
+				redoBtn.on('pointerdown', () => {
+					LevelManager.restartLevel(this);
+				});
+				
+				redoBtn.on('pointerover', () => {
+					redoBtn.setStyle({
+						color: "#56B6C6",
+						backgroundColor: "#EFE3CA"
+					});
+				});
+				
+				redoBtn.on('pointerout', () => {
+					redoBtn.setStyle({
+						color: "#170C79",
+						backgroundColor: "#8ACBD0"
+					});
+				});
+			};
+			
+			backToMain() {
+				const homeBtn = this.add.text(100, 500, "BACK TO HOME", {
+					fontSize: "24px",
+					color: "#FFD166",
+				}).setInteractive();
+				
+				homeBtn.on('pointerdown', () => {
+					this.scene.start('Menu');
+				});
+				
+				homeBtn.on('pointerover', () => {
+					homeBtn.setStyle({ color: "#FFE08A" });
+				});
+				
+				homeBtn.on('pointerout', () => {
+					homeBtn.setStyle({ color: "#FFD166" });
+				});
+			};
+		}
+		
+		/**************************************** 
+		 * LEVELS 								*
+		 ****************************************
+		 */
+		
+		/** 
+		 * LEVEL 1
+		 */
+		class Level1 extends BaseScene {
+			constructor() {
+				super('Level1');
+			}
+			
+			setupLevel() {
+				this.maxConnections = 3;
+				this.connectionsUsed = 0;
+				
+				this.createNode(150, 300, 'power');
+				this.createNode(400, 200, 'normal');
+				this.createNode(650, 300, 'core');
+				
+				this.connectionsText = this.add.text(10, 50, "🔌 Wires: 0/3", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				this.add.text(650, 10, "🎚️ LEVEL 1:", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				this.add.text(650, 30, "Training Wheels", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+			};
+			
+			onConnectAttempt(s, e) {
+				this.connectionsUsed++;
+				this.connectionsText.setText(`🔌 Wires: ${this.connectionsUsed}/${this.maxConnections}`);
+				
+				super.onConnectAttempt(s, e);
+			};
+			
+			nextLevel() {
+				this.scene.start('Level2');
+			};
+			
+			restartLevel() {
+				this.scene.start('Level1');
+			};
+		};
+		
+		/**
+		 * LEVEL 2
+		 */
+		class Level2 extends BaseScene {
+			constructor() {
+				super('Level2');
+			}
+			
+			setupLevel() {
+				this.maxConnections = 5;
+				this.connectionsUsed = 0;
+				
+				this.createNode(100, 300, 'power');
+				
+				this.createNode(250, 300, 'normal');
+				this.createNode(400, 300, 'normal');
+				this.createNode(550, 300, 'normal');
+				
+				this.createNode(250, 150, 'dead');		// trap 
+				this.createNode(400, 450, 'dead');		// trap 
+				
+				this.createNode(650, 300, 'core');
+				
+				this.connectionsText = this.add.text(10, 50, "🔌 Wires: 0/4", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				this.add.text(650, 10, "🎚️ LEVEL 2:", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				this.add.text(650, 30, "Boot Sequence", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+			};
+			
+			onConnectAttempt(s, e) {
+				this.connectionsUsed++;
+				this.connectionsText.setText(`🔌 Wires: ${this.connectionsUsed}/${this.maxConnections}`);
+				
+				super.onConnectAttempt(s, e);
+			};
+			
+			nextLevel() {
+				this.scene.start('Level3');
+			};
+			
+			restartLevel() {
+				this.scene.start('Level2');
+			};
+		};
+		
+		/**
+		 * LEVEL 3
+		 */
+		class Level3 extends BaseScene {
+			constructor() {
+				super('Level3');
+			}
+			
+			setupLevel() {
+				this.maxConnections = 7;
+				this.connectionsUsed = 0;
+				
+				this.createNode(100, 300, 'power');
+				
+				this.createNode(250, 200, 'normal');
+				this.createNode(250, 300, 'dead');
+				this.createNode(250, 400, 'normal');
+				
+				this.createNode(400, 200, 'dead');
+				this.createNode(400, 300, 'normal');
+				this.createNode(400, 400, 'dead');
+				
+				this.createNode(550, 200, 'normal');
+				this.createNode(550, 300, 'normal');
+				this.createNode(550, 400, 'normal');
+				
+				this.createNode(700, 300, 'core');
+				
+				this.connectionsText = this.add.text(10, 50, "🔌 Wires: 0/7", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				this.add.text(650, 10, "🎚️ LEVEL 3:", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				this.add.text(650, 30, "Corruption Detected", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+			};
+			
+			onConnectAttempt(s, e) {
+				if (this.connectionsUsed >= this.maxConnections) {
+					this.cameras.main.flash(200, 255, 0, 0);
+					return;
+				}
+				
+				if (e.type === "dead") {
+					e.setStrokeStyle(4, 0xFF0000);
+					
+					this.time.delayedCall(300, () => {
+						e.setStrokeStyle(2, 0xFFFFFF);
+					});
+					
+					this.showWarning("Dead Node!");
+				}
+				/*
+				const success = this.connectNodes(s, e);
+				if (!success) return;
+				*/
+				this.connectionsUsed++;
+				this.connectionsText.setText(`🔌 Wires: ${this.connectionsUsed}/${this.maxConnections}`);
+				
+				super.onConnectAttempt(s, e);
+			};
+			
+			getScores() {
+				this.score = (this.maxConnections - this.connectionsUsed) * 100;
+				this.scoreText.setText(`💎 Score: ${this.score}`);
+			};
+			
+			nextLevel() {
+				this.scene.start('Level4');
+			};
+			
+			restartLevel() {
+				this.scene.start('Level3');
+			};
+		};
+		
+		/**
+		 * LEVEL 4
+		 */
+		class Level4 extends BaseScene {
+			constructor() {
+				super('Level4');
+			}
+			
+			setupLevel() {
+				this.maxConnections = 5;
+				this.connectionsUsed = 0;
+				this.timerEnabled = false;
+				this.timeLeft = 60;		// seconds 
+				
+				this.createNode(100, 300, 'power');
+				
+				this.createNode(250, 200, 'normal');
+				this.createNode(250, 400, 'normal');
+				
+				this.createNode(400, 200, 'dead');
+				this.createNode(400, 400, 'trap');
+				
+				this.createNode(550, 300, 'normal');
+				
+				this.createNode(700, 300, 'core');
+				
+				this.connectionsText = this.add.text(10, 50, "🔌 Wires: 0/5", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				this.add.text(650, 10, "🎚️ LEVEL 4:", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				this.add.text(650, 30, "Signal Routing", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				
+				/*
+				this.timerText = this.add.text(650, 50, "⏱️ Time: 60", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				*/
+				
+				if (this.timerEnabled) {
+					this.time.addEvent({
+						delay: 1000,
+						loop: true,
+						callback: () => {
+							this.timeLeft--;
+							this.timerText.setText(`⏱️ Time: ${this.timeLeft}`);
+							
+							if (this.timeLeft <= 0) {
+								super.gameOver();
+							}
+						}
+					});
+				}
+			}
+			
+			onConnectAttempt(s, e) {
+				if (this.connectionsUsed >= this.maxConnections) {
+					this.cameras.main.flash(200, 255, 0, 0);
+					return;
+				}
+				
+				if (e.type === "trap" || e.type === "dead") {
+					e.setStrokeStyle(4, 0xFF0000);
+					
+					this.time.delayedCall(300, () => {
+						e.setStrokeStyle(2, 0xFFFFFF);
+					});
+					this.showWarning(e.type === "trap" ? "Dead End!" : "Dead Node!");
+				}
+				/*
+				const success = this.connectNodes(s, e);
+				if (!success) return;
+				*/
+				this.connectionsUsed++;
+				this.connectionsText.setText(`🔌 Wires: ${this.connectionsUsed}/${this.maxConnections}`);
+				/*
+				const reachedCore = super.checkWin();
+				
+				const newPowered = this.nodes.filter(n => n.powered).length;
+				
+				if (newPowered <= prevPowered && !reachedCore) {
+					this.chances--;
+					this.chancesText.setText(`💖 Chances: ${this.chances}`);
+					
+					if (this.chances <= 0) {
+						super.gameOver();
+					}
+					
+					// Trigger Overload
+					this.overload++;;
+					
+					super.showOverloadEffect();
+					
+					if (this.overload >= this.maxOverload) {
+						super.gameOver();
+					}
+				}
+				*/
+				if (super.levelComplete || this.chances <= 0) return;
+				
+				super.onConnectAttempt(s, e);
+			};
+			
+			getScores() {
+				if (this.timerEnabled) {
+					this.score = (this.maxConnections - this.connectionsUsed) * 100 + this.timeLeft * 10;
+				} else {
+					this.score = (this.maxConnections - this.connectionsUsed) * 100;
+				}
+				
+				this.scoreText.setText(`💎 Score: ${this.score}`);
+			};
+			
+			nextLevel() {
+				this.scene.start('Level5');
+			};
+			
+			restartLevel() {
+				this.scene.start('Level4');
+			};
+		};
+		
+		/**
+		 * LEVEL 5
+		 */
+		class Level5 extends BaseScene {
+			constructor() {
+				super('Level5');
+			}
+			
+			setupLevel() {
+				this.maxConnections = 7;
+				this.connectionsUsed = 0;
+				this.timerEnabled = false;
+				this.timeLeft = 60;		// seconds 
+				
+				this.createNode(100, 300, 'power');
+				
+				this.createNode(250, 300, 'normal');
+				this.createNode(400, 300, 'normal');
+				this.createNode(550, 300, 'trap');
+				
+				this.createNode(250, 450, 'dead');
+				this.createNode(400, 450, 'normal');
+				this.createNode(550, 450, 'normal');
+				
+				this.createNode(700, 300, 'core');
+				
+				this.connectionsText = this.add.text(10, 50, "🔌 Wires: 0/7", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				
+				this.add.text(600, 10, "🎚️ LEVEL 5:", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				this.add.text(600, 30, "Overload State", {
+					fontSize: "18px",
+					color: "#FF00FF"
+				});
+				
+				/*
+				this.timerText = this.add.text(650, 50, "⏱️ Time: 60", {
+					fontSize: "18px",
+					color: "#FFFFFF"
+				});
+				*/
+				
+				if (this.timerEnabled) {
+					this.time.addEvent({
+						delay: 1000,
+						loop: true,
+						callback: () => {
+							this.timeLeft--;
+							this.timerText.setText(`⏱️ Time: ${this.timeLeft}`);
+							
+							if (this.timeLeft <= 0) {
+								super.gameOver();
+							}
+						}
+					});
+				}
+			}
+			
+			onConnectAttempt(s, e) {
+				if (this.connectionsUsed >= this.maxConnections) {
+					this.cameras.main.flash(200, 255, 0, 0);
+					return;
+				}
+				
+				if (e.type === "trap" || e.type === "dead") {
+					e.setStrokeStyle(4, 0xFF0000);
+					
+					this.time.delayedCall(300, () => {
+						e.setStrokeStyle(2, 0xFFFFFF);
+					});
+					this.showWarning(e.type === "trap" ? "Dead End!" : "Dead Node!");
+				}
+				/*
+				const success = this.connectNodes(s, e);
+				if (!success) return;
+				*/
+				this.connectionsUsed++;
+				this.connectionsText.setText(`🔌 Wires: ${this.connectionsUsed}/${this.maxConnections}`);
+				/*
+				const reachedCore = super.checkWin();
+				
+				const newPowered = this.nodes.filter(n => n.powered).length;
+				
+				if (newPowered <= prevPowered && !reachedCore) {
+					this.chances--;
+					this.chancesText.setText(`💖 Chances: ${this.chances}`);
+					
+					if (this.chances <= 0) {
+						super.gameOver();
+					}
+					
+					// Trigger Overload
+					this.overload++;;
+					
+					super.showOverloadEffect();
+					
+					if (this.overload >= this.maxOverload) {
+						super.gameOver();
+					}
+				}
+				*/
+				if (super.levelComplete || this.chances <= 0) return;
+				
+				super.onConnectAttempt(s, e);
+			};
+			
+			getScores() {
+				if (this.timerEnabled) {
+					this.score = (this.maxConnections - this.connectionsUsed) * 100 + this.timeLeft * 10;
+				} else {
+					this.score = (this.maxConnections - this.connectionsUsed) * 100;
+				}
+				
+				this.scoreText.setText(`💎 Score: ${this.score}`);
+			};
+			
+			// Future Levels to follow...
+			nextLevel() {
+				this.scene.start('FutureLevels');
+			};
+			
+			restartLevel() {
+				this.scene.start('Level5');
+			};
+		};
+		
+		/**
+		 * FUTURE LEVELS 
+		 */
+		class FutureLevels {
+			constructor() {
+				//super('FutureLevels');
+			}
+			
+			setupLevel() {
+				this.add.text(200, 50, "COMING SOON!", {
+					fontSize: "24px",
+					color: "#F0E9B6"
+				});
+				
+				this.add.text(150, 100, "Thank you for playing my prototype game.", {
+					fontSize: "16px",
+					color: "#84C5B1"
+				});
+				
+				this.add.text(150, 130, "Please follow my Itch page for future updates.", {
+					fontSize: "16px",
+					color: "#84C5B1"
+				});
+			}
+		};
+		
+		/****************************************
+		 * 🧭 MENU 								*
+		 ****************************************
+		 */
+		class MenuScene extends Phaser.Scene {
+			constructor() {
+				super('Menu');
+			}
+			
+			preload() {
+				console.log("Menu preload running...");
+				this.load.audio('tick', 'assets/audio/tick.wav');
+			};
+			
+			create() {
+				this.pages = [
+`In the near future, humanity built a powerful 
+distributed machine intelligence called: 
+"The Core Network" 
+It wasn't just a computer - it controlled: 
+Power grids; communications; environmental systems.`,
+
+`Then... something went wrong. A cascading failure caused: 
+Sections of the network to go dark; 
+Critical nodes to disconnection; 
+Systems to misroute signals. 
+Now the machine is... fragmented.`,
+
+`You are not a hero with weapons. 
+You are a diagnostic AI booted inside the machine itself. 
+Your job: 
+Reconnect broken signal paths; 
+Avoid corrupted circuits; 
+Restore communication between modules.` 
+				];
+				
+				this.currentPage = 0;
+				this.isTyping = false;
+				this.typingEvent = null;
+				this.hasStarted = false;
+				
+				this.add.text(250, 100, "CIRCUIT FLOW", {
+					fontSize: "48px",
+					color: "#FFFFFF"
+				});
+				/*
+				this.tickSound = this.sound.add('tick', {
+					volume: 0.3
+				});
+				*/
+				this.storyText = this.add.text(150, 200, "", {
+					fontSize: "16px",
+					color: "#FFFFFF",
+					wordWrap: {width: 500 }
+				});
+				
+				this.add.text(500, 550, "▶️ Click to continue", {
+					fontSize: "14px",
+					color: "#888888"
+				});
+				
+				// Start first page 
+				this.showPage(this.currentPage);
+				
+				this.input.on('pointerdown', () => {
+					// If still typing -> finish instantly
+					if (this.isTyping) {
+						if (this.typingEvent) {
+							this.typingEvent.remove();
+						}
+						this.storyText.setText(this.pages[this.currentPage]);
+						this.isTyping = false;
+						return;
+					}
+					
+					// Next page 
+					this.currentPage++;
+					
+					if (this.currentPage < this.pages.length) {
+						this.showPage(this.currentPage);
+					} else {
+						this.hasStarted = true;
+						// Show START button after story ends 
+						this.showStartButton();
+					}
+				});
+			}
+			
+			showPage(index) {
+				this.storyText.setText("");		// clear screen 
+				this.isTyping = true;
+				
+				this.typeText(this.storyText, this.pages[index], 20, () => {
+					this.isTyping = false;
+				});
+			};
+			
+			showStartButton() {
+				const startBtn = this.add.text(300, 500, "START GAME", {
+					fontSize: "28px",
+					color: "#50FF00",
+				}).setInteractive();
+				
+				startBtn.on('pointerdown', () => {
+					LevelManager.startGame(this);
+				});
+				
+				startBtn.on('pointerover', () => {
+					startBtn.setStyle({ color: "#FFFF00" });
+				});
+				
+				startBtn.on('pointerout', () => {
+					startBtn.setStyle({ color: "#00FF00" });
+				});
+			}
+			
+			typeText(textObject, fullText, speed = 30, onComplete = null) {
+				let index = 0;
+				
+				this.typingEvent = this.time.addEvent({
+					delay: speed,
+					repeat: fullText.length - 1,
+					callback: () => {
+						const chr = fullText[index];
+						textObject.text += chr;
+						index++;
+						/*
+						if (chr !== " " && chr !== "\n") {
+							this.tickSound.play();
+						}
+						*/
+						if (index === fullText.length) {
+							this.typingEvent = null;
+							if (onComplete) onComplete();
+						}
+					}
+				});
+			};
+		};
+		
+		/**************************************** 
+		 * 🎮 GAME CONFIG 						* 
+		 ****************************************
+		 */
+		const config = {
+			type: Phaser.AUTO,
+			width: 800,
+			height: 600,
+			backgroundColor: "#1A1A1A",
+			scene: [
+				MenuScene,
+				Level1,
+				Level2,
+				Level3,
+				Level4,
+				Level5
+			]
+		};
+		
+		new Phaser.Game(config);
+	</script>
+</body>
+</html>
